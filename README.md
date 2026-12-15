@@ -21,6 +21,16 @@ No credentials are required by default. If a large repository reaches GitHub's a
 | `1` | At least one source item is absent or differs | `differences` |
 | `2` | The comparison could not be completed | `incomplete` |
 
+## Real migration check: RE5Fix
+
+On 2026-12-15, Forge Audit compared the [archived GitHub repository and migration notice](https://github.com/Lyall/RE5Fix) with the [repository on Codeberg](https://codeberg.org/Lyall/RE5Fix).
+
+```sh
+python forge_audit.py compare https://github.com/Lyall/RE5Fix https://codeberg.org/Lyall/RE5Fix
+```
+
+The audit reported one difference (exit code `1`). The `master` branch pointed to `b6cfb215fbe9` on GitHub and `605b2b707524` on Codeberg. All 5 GitHub tags, 14 issues, 18 issue comments, and 5 published releases had matches. All 5 uploaded release assets matched by filename and byte size.
+
 ## Try the offline example
 
 ```sh
