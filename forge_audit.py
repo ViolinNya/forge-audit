@@ -24,7 +24,7 @@ class AuditError(Exception):
 GIT_OBJECT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 SNAPSHOT_VERSION = 2
 PULL_REQUEST_STATES = {'open', 'closed', 'merged'}
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 
 
 @dataclass(frozen=True)
