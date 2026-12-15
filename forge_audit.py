@@ -23,6 +23,7 @@ class AuditError(Exception):
 
 GIT_OBJECT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 SNAPSHOT_VERSION = 1
+VERSION = '0.2.0'
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,7 @@ class Repository:
 
 
 def get_json(url, *, token=None):
-    request = Request(url, headers={'Accept': 'application/json', 'User-Agent': 'forge-audit/0.1'})
+    request = Request(url, headers={'Accept': 'application/json', 'User-Agent': f'forge-audit/{VERSION}'})
     if token and urlsplit(url).netloc == 'api.github.com':
         request.add_unredirected_header('Authorization', f'Bearer {token}')
     try:
@@ -326,6 +327,7 @@ def demo_snapshots():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', action='version', version=f'Forge Audit {VERSION}')
     commands = parser.add_subparsers(dest='command', required=True)
     pair = commands.add_parser('compare', help='Compare public repository URLs or saved snapshots')
     pair.add_argument('github', metavar='GITHUB', help='GitHub repository URL or snapshot file')
