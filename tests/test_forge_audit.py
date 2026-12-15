@@ -1,10 +1,11 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -103,6 +104,80 @@ class AuditTests(unittest.TestCase):
         del forgejo['refs']['refs/tags/v2.4.0']
         result = forge_audit.compare(forge_audit.snapshot(**github), forge_audit.snapshot(**forgejo))
         self.assertEqual([finding['kind'] for finding in result], ['missing_ref', 'changed_asset_size'])
+
+    def test_saved_snapshots_compare_offline_without_exporting_comment_text(self):
+        github, forgejo = load_example('github'), load_example('forgejo')
+        source, target = forge_audit.snapshot(**github), forge_audit.snapshot(**forgejo)
+        with TemporaryDirectory() as directory:
+            before, after = Path(directory) / 'before.json', Path(directory) / 'after.json'
+            with patch.object(forge_audit, 'fetch', side_effect=[source, target]), redirect_stdout(StringIO()):
+                self.assertEqual(forge_audit.main(['snapshot', source.url, '-o', str(before)]), 0)
+                self.assertEqual(forge_audit.main(['snapshot', target.url, '-o', str(after)]), 0)
+
+            saved = before.read_text(encoding='utf-8')
+            self.assertNotIn(github['comments'][0]['body'], saved)
+            self.assertEqual(len(json.loads(saved)['comments'][0]['sha256']), 64)
+            output = StringIO()
+            with patch.object(forge_audit, 'fetch') as fetch, redirect_stdout(output):
+                result = forge_audit.main(['compare', str(before), str(after), '--format', 'json'])
+                fetch.assert_not_called()
+            self.assertEqual(result, 1)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['findings'], forge_audit.compare(source, target))
+            self.assertTrue(report['source_captured_at'].endswith('+00:00'))
+            self.assertTrue(report['target_captured_at'].endswith('+00:00'))
+
+    def test_saved_baseline_ignores_issues_created_on_github_after_capture(self):
+        github, forgejo = load_example('github'), load_example('forgejo')
+        forgejo['releases'][0]['assets'].append(github['releases'][0]['assets'][1])
+        target = forge_audit.snapshot(**forgejo)
+        with TemporaryDirectory() as directory:
+            before = Path(directory) / 'before.json'
+            forge_audit.write_snapshot(before, forge_audit.snapshot(**github))
+            github['issues'].append({'number': 185})
+            self.assertEqual(forge_audit.compare(forge_audit.snapshot(**github), target), [
+                {'kind': 'missing_issue', 'number': 185},
+            ])
+            output = StringIO()
+            with patch.object(forge_audit, 'fetch', return_value=target) as fetch, redirect_stdout(output):
+                result = forge_audit.main(['compare', str(before), target.url, '--format', 'json'])
+                fetch.assert_called_once_with(forge_audit.Repository.parse(target.url, github=False), token=None)
+            self.assertEqual(result, 0)
+            self.assertEqual(json.loads(output.getvalue())['findings'], [])
+
+    def test_unsupported_snapshot_schema_cannot_produce_a_comparison(self):
+        with TemporaryDirectory() as directory:
+            before = Path(directory) / 'before.json'
+            before.write_text('{"version": 2}', encoding='utf-8')
+            output = StringIO()
+            with patch.object(forge_audit, 'fetch') as fetch, redirect_stdout(output):
+                result = forge_audit.main(['compare', str(before), 'https://codeberg.org/x/y', '--format', 'json'])
+                fetch.assert_not_called()
+            self.assertEqual(result, 2)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['status'], 'incomplete')
+            self.assertIn('Unsupported snapshot version', report['error'])
+            self.assertNotIn('findings', report)
+
+    def test_snapshot_never_overwrites_a_baseline(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'before.json'
+            path.write_text('existing baseline', encoding='utf-8')
+            error = StringIO()
+            with patch.object(forge_audit, 'fetch') as fetch, redirect_stderr(error):
+                result = forge_audit.main(['snapshot', 'https://github.com/x/y', '-o', str(path)])
+                fetch.assert_not_called()
+            self.assertEqual(result, 2)
+            self.assertIn('Snapshot already exists', error.getvalue())
+            self.assertEqual(path.read_text(encoding='utf-8'), 'existing baseline')
+
+    def test_capture_failure_leaves_no_snapshot(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'before.json'
+            with patch.object(forge_audit, 'fetch', side_effect=forge_audit.AuditError('HTTP 503')), redirect_stderr(StringIO()):
+                result = forge_audit.main(['snapshot', 'https://github.com/x/y', '-o', str(path)])
+            self.assertEqual(result, 2)
+            self.assertFalse(path.exists())
 
 
 if __name__ == '__main__':

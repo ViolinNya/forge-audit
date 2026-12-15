@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,10 @@ class AuditError(Exception):
     pass
 
 
+GIT_OBJECT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
+SNAPSHOT_VERSION = 1
+
+
 @dataclass(frozen=True)
 class Repository:
     url: str
@@ -28,6 +33,8 @@ class Repository:
 
     @classmethod
     def parse(cls, url, *, github):
+        if not isinstance(url, str):
+            raise AuditError('Use an HTTPS repository URL ending in /owner/repo.')
         parts = urlsplit(url)
         segments = parts.path.strip('/').removesuffix('.git').split('/')
         if (
@@ -39,6 +46,8 @@ class Repository:
             raise AuditError('Use an HTTPS repository URL ending in /owner/repo.')
         if github and (parts.netloc.lower() != 'github.com' or len(segments) != 2):
             raise AuditError('The source must be a github.com repository.')
+        if not github and parts.hostname == 'github.com':
+            raise AuditError('The target must be a Forgejo repository.')
         owner, name = segments[-2:]
         root = f'https://{parts.netloc}'
         subpath = '/'.join(segments[:-2])
@@ -105,7 +114,7 @@ def git_refs(url):
     refs = {}
     for line in result.stdout.splitlines():
         oid, _, ref = line.partition('\t')
-        if not ref.startswith(('refs/heads/', 'refs/tags/')) or not re.fullmatch(r'[0-9a-f]{40,64}', oid):
+        if not ref.startswith(('refs/heads/', 'refs/tags/')) or not GIT_OBJECT_ID.fullmatch(oid):
             raise AuditError(f'Unexpected Git ref from {url}')
         if not ref.endswith('^{}'):
             refs[ref] = oid
@@ -115,10 +124,20 @@ def git_refs(url):
 @dataclass
 class Snapshot:
     url: str
-    refs: dict
-    issues: set
-    comments: dict
-    releases: dict
+    refs: dict[str, str]
+    issues: set[int]
+    comments: dict[int, dict[int, tuple[str, str]]]
+    releases: dict[str, dict[str, int]]
+    captured_at: str | None = None
+
+
+def utc_timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError('Expected an ISO 8601 timestamp')
+    timestamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if timestamp.tzinfo is None:
+        raise ValueError('Timestamp must include a time zone')
+    return timestamp.astimezone(timezone.utc).isoformat()
 
 
 def snapshot(url, refs, issues, comments, releases):
@@ -136,12 +155,12 @@ def snapshot(url, refs, issues, comments, releases):
             raise AuditError(f'Could not associate comment {comment["id"]} with an issue in {url}')
         issue_number = int(number[1])
         if issue_number in issue_numbers:
-            timestamp = datetime.fromisoformat(comment['created_at'].replace('Z', '+00:00'))
-            if timestamp.tzinfo is None:
-                raise AuditError(f'Comment {comment["id"]} in {url} has no time zone')
-            timestamp = timestamp.astimezone(timezone.utc).isoformat()
+            try:
+                timestamp = utc_timestamp(comment['created_at'])
+            except ValueError as error:
+                raise AuditError(f'Invalid timestamp for comment {comment["id"]} in {url}: {error}') from error
             body = comment['body'].replace('\r\n', '\n')
-            issue_comments[issue_number][comment['id']] = (timestamp, body)
+            issue_comments[issue_number][comment['id']] = (timestamp, sha256(body.encode('utf-8')).hexdigest())
 
     assets_by_release = {}
     for release in releases:
@@ -174,6 +193,85 @@ def fetch(repo, *, token=None):
                 raise AuditError(f'Invalid release ID from {repo.url}')
             release['assets'] = list_objects(f'{repo.api}/releases/{release_id}/assets', repo, token=token)
     return snapshot(repo.url, git_refs(repo.url), issues, comments, releases)
+
+
+def write_snapshot(path, data):
+    payload = {
+        'version': SNAPSHOT_VERSION,
+        'repository': data.url,
+        'captured_at': datetime.now(timezone.utc).isoformat(),
+        'refs': data.refs,
+        'issues': sorted(data.issues),
+        'comments': [
+            {'issue': number, 'id': comment_id, 'created_at': timestamp, 'sha256': digest}
+            for number, comments in sorted(data.comments.items())
+            for comment_id, (timestamp, digest) in sorted(comments.items())
+        ],
+        'releases': data.releases,
+    }
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + '\n'
+    file = path.open('x', encoding='utf-8', newline='\n')
+    try:
+        with file:
+            file.write(encoded)
+    except BaseException:
+        # A failed or interrupted write must not leave a partial baseline behind.
+        path.unlink(missing_ok=True)
+        raise
+
+
+def read_snapshot(path, *, github):
+    try:
+        with path.open(encoding='utf-8-sig') as file:
+            data = json.load(file)
+        version = data['version']
+        if type(version) is not int or version != SNAPSHOT_VERSION:
+            raise AuditError(f'Unsupported snapshot version {version!r}')
+        repo = Repository.parse(data['repository'], github=github)
+        captured_at = utc_timestamp(data['captured_at'])
+        refs, issues, releases = data['refs'], data['issues'], data['releases']
+        if not isinstance(refs, dict) or not all(
+            ref.startswith(('refs/heads/', 'refs/tags/')) and not ref.endswith('^{}')
+            and isinstance(oid, str) and GIT_OBJECT_ID.fullmatch(oid)
+            for ref, oid in refs.items()
+        ):
+            raise AuditError('Invalid Git refs')
+        if not isinstance(issues, list) or not all(type(number) is int and number > 0 for number in issues):
+            raise AuditError('Invalid issue numbers')
+        issue_numbers = set(issues)
+        if len(issues) != len(issue_numbers):
+            raise AuditError('Duplicate issue numbers')
+        if not isinstance(releases, dict) or not all(
+            tag and isinstance(assets, dict)
+            and all(name and type(size) is int and size >= 0 for name, size in assets.items())
+            for tag, assets in releases.items()
+        ):
+            raise AuditError('Invalid release assets')
+        if not isinstance(data['comments'], list):
+            raise AuditError('Invalid issue comments')
+        comments = defaultdict(dict)
+        for comment in data['comments']:
+            number, comment_id, digest = comment['issue'], comment['id'], comment['sha256']
+            if (type(number) is not int or number not in issue_numbers or type(comment_id) is not int
+                or comment_id <= 0 or comment_id in comments[number]
+                or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+                raise AuditError('Invalid issue comment')
+            comments[number][comment_id] = (utc_timestamp(comment['created_at']), digest)
+        return Snapshot(repo.url, refs, issue_numbers, comments, releases, captured_at)
+    except (AuditError, OSError, KeyError, TypeError, ValueError) as error:
+        raise AuditError(f'Invalid snapshot {str(path)!r}: {error}') from error
+
+
+def fetch_input(value, *, github, token_env=None):
+    if '://' not in value:
+        return read_snapshot(Path(value), github=github)
+    repo = Repository.parse(value, github=github)
+    token = None
+    if github and token_env:
+        token = os.environ.get(token_env)
+        if not token:
+            raise AuditError(f'Environment variable {token_env} is empty or unset')
+    return fetch(repo, token=token)
 
 
 def compare(source, target):
@@ -229,30 +327,40 @@ def demo_snapshots():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    pair = commands.add_parser('compare', help='Compare two public HTTPS repository URLs')
-    pair.add_argument('github', metavar='GITHUB_URL')
-    pair.add_argument('forgejo', metavar='FORGEJO_URL')
-    pair.add_argument('--github-token-env', metavar='VARIABLE', help='read an optional GitHub API token from VARIABLE')
+    pair = commands.add_parser('compare', help='Compare public repository URLs or saved snapshots')
+    pair.add_argument('github', metavar='GITHUB', help='GitHub repository URL or snapshot file')
+    pair.add_argument('forgejo', metavar='FORGEJO', help='Forgejo repository URL or snapshot file')
+    capture = commands.add_parser('snapshot', help='Save the current state of a public GitHub or Forgejo repository')
+    capture.add_argument('url', metavar='REPOSITORY_URL')
+    capture.add_argument('-o', '--output', type=Path, required=True, help='path to a new JSON snapshot')
+    for command in (pair, capture):
+        command.add_argument('--github-token-env', metavar='VARIABLE', help='read an optional GitHub API token from VARIABLE')
     demo = commands.add_parser('demo', help='Run the offline example with a missing release asset')
     for command in (pair, demo):
         command.add_argument('--format', choices=('text', 'json'), default='text')
     args = parser.parse_args(argv)
 
     try:
+        if args.command == 'snapshot':
+            if args.output.exists():
+                raise AuditError(f'Snapshot already exists: {args.output}')
+            if '://' not in args.url:
+                raise AuditError('Use an HTTPS repository URL ending in /owner/repo.')
+            data = fetch_input(args.url, github=urlsplit(args.url).hostname == 'github.com',
+                               token_env=args.github_token_env)
+            write_snapshot(args.output, data)
+            print(f'Saved snapshot of {data.url} to {args.output}')
+            return 0
         if args.command == 'demo':
             source, target = demo_snapshots()
         else:
-            source_repo = Repository.parse(args.github, github=True)
-            target_repo = Repository.parse(args.forgejo, github=False)
-            token = None
-            if args.github_token_env:
-                token = os.environ.get(args.github_token_env)
-                if not token:
-                    raise AuditError(f'Environment variable {args.github_token_env} is empty or unset')
-            source, target = fetch(source_repo, token=token), fetch(target_repo)
+            source = fetch_input(args.github, github=True, token_env=args.github_token_env)
+            target = fetch_input(args.forgejo, github=False)
         findings = compare(source, target)
     except (AuditError, OSError, KeyError, TypeError, ValueError) as error:
-        if args.format == 'json':
+        if args.command == 'snapshot':
+            print(f'Snapshot not saved: {error}', file=sys.stderr)
+        elif args.format == 'json':
             print(json.dumps({'status': 'incomplete', 'error': str(error)}))
         else:
             print(f'Comparison incomplete: {error}', file=sys.stderr)
@@ -261,9 +369,14 @@ def main(argv=None):
     if args.format == 'json':
         report = {'status': 'differences' if findings else 'match', 'source': source.url,
                   'target': target.url, 'findings': findings}
+        for side, data in (('source', source), ('target', target)):
+            if data.captured_at:
+                report[f'{side}_captured_at'] = data.captured_at
         print(json.dumps(report, indent=2))
     else:
-        print(f'GitHub  {source.url}\nForgejo {target.url}')
+        for label, data in (('GitHub ', source), ('Forgejo', target)):
+            captured = f' (snapshot {data.captured_at})' if data.captured_at else ''
+            print(f'{label} {data.url}{captured}')
         for finding in findings:
             print(f'- {MESSAGES[finding["kind"]].format(**finding)}')
         print(f'Differences: {len(findings)}' if findings else 'No differences in the checked data.')

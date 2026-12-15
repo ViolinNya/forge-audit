@@ -31,6 +31,24 @@ python forge_audit.py compare https://github.com/Lyall/RE5Fix https://codeberg.o
 
 The audit reported one difference (exit code `1`). The `master` branch pointed to `b6cfb215fbe9` on GitHub and `605b2b707524` on Codeberg. All 5 GitHub tags, 14 issues, 18 issue comments, and 5 published releases had matches. All 5 uploaded release assets matched by filename and byte size.
 
+## Save a baseline before migrating
+
+Save the GitHub repository state before the import. Afterward, use the saved baseline in place of the GitHub URL. Activity on GitHub after the capture stays out of the comparison.
+
+```sh
+python forge_audit.py snapshot https://github.com/OWNER/REPO -o before.json
+python forge_audit.py compare before.json https://codeberg.org/OWNER/REPO --format json
+```
+
+To repeat the same comparison offline, capture the Forgejo side too. With two snapshot files, `compare` works without network access or Git.
+
+```sh
+python forge_audit.py snapshot https://codeberg.org/OWNER/REPO -o after.json
+python forge_audit.py compare before.json after.json --format json
+```
+
+The output path must be new so a previous baseline is protected. A snapshot carries its capture time, Git refs, issue numbers, comment IDs and timestamps, SHA-256 digests of normalized comment text, and release asset metadata. For a stable baseline, capture while writes to the source repository are paused. The capture reads Git and the APIs in several requests.
+
 ## Try the offline example
 
 ```sh
