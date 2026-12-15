@@ -22,7 +22,8 @@ class AuditError(Exception):
 
 
 GIT_OBJECT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
+PULL_REQUEST_STATES = {'open', 'closed', 'merged'}
 VERSION = '0.2.0'
 
 
@@ -130,6 +131,7 @@ class Snapshot:
     comments: dict[int, dict[int, tuple[str, str]]]
     releases: dict[str, dict[str, int]]
     captured_at: str | None = None
+    pull_requests: dict[int, str] | None = None
 
 
 def utc_timestamp(value):
@@ -141,27 +143,45 @@ def utc_timestamp(value):
     return timestamp.astimezone(timezone.utc).isoformat()
 
 
-def snapshot(url, refs, issues, comments, releases):
+def pull_request_state(pull_request):
+    state = pull_request['state']
+    if state == 'open':
+        return state
+    if state == 'closed':
+        merged = pull_request.get('merged')
+        if type(merged) is bool:
+            return 'merged' if merged else 'closed'
+        if 'merged_at' in pull_request:
+            return 'merged' if pull_request['merged_at'] else 'closed'
+    raise AuditError(f'Could not determine whether pull request #{pull_request["number"]} was merged')
+
+
+def snapshot(url, refs, issues, comments, releases, pull_requests=None):
     """Normalize the Git refs and the public API payloads used by both providers."""
     issue_numbers = {issue['number'] for issue in issues if issue.get('pull_request') is None}
-    issue_comments = defaultdict(dict)
+    pull_states = None
+    if pull_requests is not None:
+        pull_states = {}
+        for pull_request in pull_requests:
+            number = pull_request['number']
+            if type(number) is not int or number <= 0 or number in issue_numbers or number in pull_states:
+                raise AuditError(f'Invalid pull request number {number!r} in {url}')
+            pull_states[number] = pull_request_state(pull_request)
+    discussion_numbers = issue_numbers.union(pull_states or {})
+    discussion_comments = defaultdict(dict)
     for comment in comments:
-        if comment.get('pull_request_url'):
-            continue
-        issue_url = comment.get('issue_url') or comment['html_url']
-        number = re.search(r'/issues/(\d+)/?$', urlsplit(issue_url).path)
-        if not number:
-            if re.search(r'/pulls?/(\d+)/?$', urlsplit(issue_url).path):
-                continue
-            raise AuditError(f'Could not associate comment {comment["id"]} with an issue in {url}')
-        issue_number = int(number[1])
-        if issue_number in issue_numbers:
+        thread_url = comment.get('pull_request_url') or comment.get('issue_url') or comment['html_url']
+        thread = re.search(r'/(?:issues|pulls?)/(\d+)/?$', urlsplit(thread_url).path)
+        if not thread:
+            raise AuditError(f'Could not associate comment {comment["id"]} with an issue or pull request in {url}')
+        number = int(thread[1])
+        if number in discussion_numbers:
             try:
                 timestamp = utc_timestamp(comment['created_at'])
             except ValueError as error:
                 raise AuditError(f'Invalid timestamp for comment {comment["id"]} in {url}: {error}') from error
             body = comment['body'].replace('\r\n', '\n')
-            issue_comments[issue_number][comment['id']] = (timestamp, sha256(body.encode('utf-8')).hexdigest())
+            discussion_comments[number][comment['id']] = (timestamp, sha256(body.encode('utf-8')).hexdigest())
 
     assets_by_release = {}
     for release in releases:
@@ -177,15 +197,16 @@ def snapshot(url, refs, issues, comments, releases):
                 raise AuditError(f'Invalid asset metadata in release {tag!r} in {url}')
             assets[name] = size
         assets_by_release[tag] = assets
-    return Snapshot(url, refs, issue_numbers, issue_comments, assets_by_release)
+    return Snapshot(url, refs, issue_numbers, discussion_comments, assets_by_release, pull_requests=pull_states)
 
 
-def fetch(repo, *, token=None):
+def fetch(repo, *, token=None, include_pulls=True):
     metadata, _ = get_json(repo.api, token=token)
     if not isinstance(metadata, dict) or metadata.get('private') is not False:
         raise AuditError(f'Could not confirm that {repo.url} is public')
     issues = list_objects(f'{repo.api}/issues', repo, token=token, state='all')
-    comments = list_objects(f'{repo.api}/issues/comments', repo, token=token) if issues else []
+    pulls = list_objects(f'{repo.api}/pulls', repo, token=token, state='all') if include_pulls else None
+    comments = list_objects(f'{repo.api}/issues/comments', repo, token=token) if issues or pulls else []
     releases = list_objects(f'{repo.api}/releases', repo, token=token)
     for release in releases:
         if not release['draft']:
@@ -193,23 +214,29 @@ def fetch(repo, *, token=None):
             if type(release_id) is not int or release_id <= 0:
                 raise AuditError(f'Invalid release ID from {repo.url}')
             release['assets'] = list_objects(f'{repo.api}/releases/{release_id}/assets', repo, token=token)
-    return snapshot(repo.url, git_refs(repo.url), issues, comments, releases)
+    return snapshot(repo.url, git_refs(repo.url), issues, comments, releases, pull_requests=pulls)
 
 
 def write_snapshot(path, data):
+    version = SNAPSHOT_VERSION if data.pull_requests is not None else 1
+    comment_number_key = 'number' if version == SNAPSHOT_VERSION else 'issue'
     payload = {
-        'version': SNAPSHOT_VERSION,
+        'version': version,
         'repository': data.url,
         'captured_at': datetime.now(timezone.utc).isoformat(),
         'refs': data.refs,
         'issues': sorted(data.issues),
         'comments': [
-            {'issue': number, 'id': comment_id, 'created_at': timestamp, 'sha256': digest}
+            {comment_number_key: number, 'id': comment_id, 'created_at': timestamp, 'sha256': digest}
             for number, comments in sorted(data.comments.items())
             for comment_id, (timestamp, digest) in sorted(comments.items())
         ],
         'releases': data.releases,
     }
+    if data.pull_requests is not None:
+        payload['pull_requests'] = [
+            {'number': number, 'state': state} for number, state in sorted(data.pull_requests.items())
+        ]
     encoded = json.dumps(payload, indent=2, sort_keys=True) + '\n'
     file = path.open('x', encoding='utf-8', newline='\n')
     try:
@@ -226,7 +253,7 @@ def read_snapshot(path, *, github):
         with path.open(encoding='utf-8-sig') as file:
             data = json.load(file)
         version = data['version']
-        if type(version) is not int or version != SNAPSHOT_VERSION:
+        if type(version) is not int or version not in (1, SNAPSHOT_VERSION):
             raise AuditError(f'Unsupported snapshot version {version!r}')
         repo = Repository.parse(data['repository'], github=github)
         captured_at = utc_timestamp(data['captured_at'])
@@ -242,6 +269,18 @@ def read_snapshot(path, *, github):
         issue_numbers = set(issues)
         if len(issues) != len(issue_numbers):
             raise AuditError('Duplicate issue numbers')
+        pulls = None
+        if version == SNAPSHOT_VERSION:
+            if not isinstance(data['pull_requests'], list):
+                raise AuditError('Invalid pull request list')
+            pulls = {}
+            for pull in data['pull_requests']:
+                number, state = pull['number'], pull['state']
+                if (type(number) is not int or number <= 0 or number in issue_numbers or number in pulls
+                    or state not in PULL_REQUEST_STATES):
+                    raise AuditError('Invalid pull request')
+                pulls[number] = state
+        discussion_numbers = issue_numbers.union(pulls or {})
         if not isinstance(releases, dict) or not all(
             tag and isinstance(assets, dict)
             and all(name and type(size) is int and size >= 0 for name, size in assets.items())
@@ -249,30 +288,49 @@ def read_snapshot(path, *, github):
         ):
             raise AuditError('Invalid release assets')
         if not isinstance(data['comments'], list):
-            raise AuditError('Invalid issue comments')
+            raise AuditError('Invalid discussion comments')
         comments = defaultdict(dict)
+        comment_number_key = 'number' if version == SNAPSHOT_VERSION else 'issue'
         for comment in data['comments']:
-            number, comment_id, digest = comment['issue'], comment['id'], comment['sha256']
-            if (type(number) is not int or number not in issue_numbers or type(comment_id) is not int
+            number, comment_id, digest = comment[comment_number_key], comment['id'], comment['sha256']
+            if (type(number) is not int or number not in discussion_numbers or type(comment_id) is not int
                 or comment_id <= 0 or comment_id in comments[number]
                 or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)):
-                raise AuditError('Invalid issue comment')
+                raise AuditError('Invalid discussion comment')
             comments[number][comment_id] = (utc_timestamp(comment['created_at']), digest)
-        return Snapshot(repo.url, refs, issue_numbers, comments, releases, captured_at)
+        return Snapshot(repo.url, refs, issue_numbers, comments, releases, captured_at, pull_requests=pulls)
     except (AuditError, OSError, KeyError, TypeError, ValueError) as error:
         raise AuditError(f'Invalid snapshot {str(path)!r}: {error}') from error
 
 
-def fetch_input(value, *, github, token_env=None):
-    if '://' not in value:
-        return read_snapshot(Path(value), github=github)
+def fetch_repository(value, *, github, token_env=None, include_pulls=True):
     repo = Repository.parse(value, github=github)
     token = None
     if github and token_env:
         token = os.environ.get(token_env)
         if not token:
             raise AuditError(f'Environment variable {token_env} is empty or unset')
-    return fetch(repo, token=token)
+    return fetch(repo, token=token, include_pulls=include_pulls)
+
+
+def comparison_inputs(github, forgejo, token_env):
+    source = None if '://' in github else read_snapshot(Path(github), github=True)
+    target = None if '://' in forgejo else read_snapshot(Path(forgejo), github=False)
+    include_pulls = all(data is None or data.pull_requests is not None for data in (source, target))
+    if source is None:
+        source = fetch_repository(github, github=True, token_env=token_env, include_pulls=include_pulls)
+    if target is None:
+        target = fetch_repository(forgejo, github=False, include_pulls=include_pulls)
+    return source, target
+
+
+def unmatched_comments(source, target, number):
+    available = Counter(target.comments.get(number, {}).values())
+    for comment_id, content in sorted(source.comments.get(number, {}).items()):
+        if available[content]:
+            available[content] -= 1
+        else:
+            yield comment_id
 
 
 def compare(source, target):
@@ -286,13 +344,18 @@ def compare(source, target):
         if number not in target.issues:
             findings.append({'kind': 'missing_issue', 'number': number})
             continue
-        old_comments = source.comments.get(number, {})
-        unmatched = Counter(target.comments.get(number, {}).values())
-        for comment_id, content in sorted(old_comments.items()):
-            if unmatched[content]:
-                unmatched[content] -= 1
-            else:
-                findings.append({'kind': 'missing_comment', 'number': number, 'source_id': comment_id})
+        for comment_id in unmatched_comments(source, target, number):
+            findings.append({'kind': 'missing_comment', 'number': number, 'source_id': comment_id})
+    if source.pull_requests is not None and target.pull_requests is not None:
+        for number, state in sorted(source.pull_requests.items()):
+            if number not in target.pull_requests:
+                findings.append({'kind': 'missing_pull_request', 'number': number})
+                continue
+            if state != target.pull_requests[number]:
+                findings.append({'kind': 'changed_pull_request_state', 'number': number,
+                                 'source': state, 'target': target.pull_requests[number]})
+            for comment_id in unmatched_comments(source, target, number):
+                findings.append({'kind': 'missing_pull_request_comment', 'number': number, 'source_id': comment_id})
     for tag, assets in sorted(source.releases.items()):
         if tag not in target.releases:
             findings.append({'kind': 'missing_release', 'tag': tag})
@@ -312,14 +375,19 @@ MESSAGES = {
     'changed_ref': 'Changed Git ref {ref!r} ({source} -> {target})',
     'missing_issue': 'Missing issue #{number}',
     'missing_comment': 'No matching comment on issue #{number} (GitHub comment ID {source_id})',
+    'missing_pull_request': 'Missing pull request #{number}',
+    'changed_pull_request_state': 'Changed pull request state for #{number} ({source} -> {target})',
+    'missing_pull_request_comment': 'No matching discussion comment on pull request #{number} (GitHub comment ID {source_id})',
     'missing_release': 'Missing release {tag!r}',
     'missing_asset': 'Missing release asset {asset!r} in {tag!r} ({source_size} bytes on GitHub)',
     'changed_asset_size': 'Changed release asset size for {asset!r} in {tag!r} ({source_size} -> {target_size} bytes)',
 }
 
 
-def demo_snapshots():
+def demo_snapshots(scenario):
     examples = Path(__file__).resolve().parent / 'examples'
+    if scenario == 'pull-request':
+        examples /= 'pull-request'
     for platform in ('github', 'forgejo'):
         with (examples / f'{platform}.json').open(encoding='utf-8') as file:
             yield snapshot(**json.load(file))
@@ -337,7 +405,8 @@ def main(argv=None):
     capture.add_argument('-o', '--output', type=Path, required=True, help='path to a new JSON snapshot')
     for command in (pair, capture):
         command.add_argument('--github-token-env', metavar='VARIABLE', help='read an optional GitHub API token from VARIABLE')
-    demo = commands.add_parser('demo', help='Run the offline example with a missing release asset')
+    demo = commands.add_parser('demo', help='Run an offline example')
+    demo.add_argument('--scenario', choices=('release', 'pull-request'), default='release')
     for command in (pair, demo):
         command.add_argument('--format', choices=('text', 'json'), default='text')
     args = parser.parse_args(argv)
@@ -346,18 +415,15 @@ def main(argv=None):
         if args.command == 'snapshot':
             if args.output.exists():
                 raise AuditError(f'Snapshot already exists: {args.output}')
-            if '://' not in args.url:
-                raise AuditError('Use an HTTPS repository URL ending in /owner/repo.')
-            data = fetch_input(args.url, github=urlsplit(args.url).hostname == 'github.com',
-                               token_env=args.github_token_env)
+            data = fetch_repository(args.url, github=urlsplit(args.url).hostname == 'github.com',
+                                    token_env=args.github_token_env)
             write_snapshot(args.output, data)
             print(f'Saved snapshot of {data.url} to {args.output}')
             return 0
         if args.command == 'demo':
-            source, target = demo_snapshots()
+            source, target = demo_snapshots(args.scenario)
         else:
-            source = fetch_input(args.github, github=True, token_env=args.github_token_env)
-            target = fetch_input(args.forgejo, github=False)
+            source, target = comparison_inputs(args.github, args.forgejo, args.github_token_env)
         findings = compare(source, target)
     except (AuditError, OSError, KeyError, TypeError, ValueError) as error:
         if args.command == 'snapshot':
@@ -368,9 +434,10 @@ def main(argv=None):
             print(f'Comparison incomplete: {error}', file=sys.stderr)
         return 2
 
+    pull_requests_checked = source.pull_requests is not None and target.pull_requests is not None
     if args.format == 'json':
         report = {'status': 'differences' if findings else 'match', 'source': source.url,
-                  'target': target.url, 'findings': findings}
+                  'target': target.url, 'findings': findings, 'pull_requests_checked': pull_requests_checked}
         for side, data in (('source', source), ('target', target)):
             if data.captured_at:
                 report[f'{side}_captured_at'] = data.captured_at
@@ -379,6 +446,8 @@ def main(argv=None):
         for label, data in (('GitHub ', source), ('Forgejo', target)):
             captured = f' (snapshot {data.captured_at})' if data.captured_at else ''
             print(f'{label} {data.url}{captured}')
+        if args.command == 'compare' and not pull_requests_checked:
+            print('Pull request checks require pull request data in both inputs.')
         for finding in findings:
             print(f'- {MESSAGES[finding["kind"]].format(**finding)}')
         print(f'Differences: {len(findings)}' if findings else 'No differences in the checked data.')

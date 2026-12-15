@@ -1,0 +1,16 @@
+{
+  "url": "https://codeberg.org/example/field-notes",
+  "refs": {},
+  "issues": [],
+  "pull_requests": [{"number": 7, "state": "closed", "merged": true, "merged_at": "2026-10-26T15:00:00+01:00"}],
+  "comments": [
+    {
+      "id": 114,
+      "issue_url": "",
+      "pull_request_url": "https://codeberg.org/example/field-notes/pulls/7",
+      "created_at": "2026-10-25T19:30:00+01:00",
+      "body": "Confirmed that the export works."
+    }
+  ],
+  "releases": []
+}

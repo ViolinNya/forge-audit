@@ -16,8 +16,11 @@ import forge_audit
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load_example(platform):
-    return json.loads((ROOT / 'examples' / f'{platform}.json').read_text(encoding='utf-8'))
+def load_example(platform, scenario='release'):
+    directory = ROOT / 'examples'
+    if scenario == 'pull-request':
+        directory /= scenario
+    return json.loads((directory / f'{platform}.json').read_text(encoding='utf-8'))
 
 
 class AuditTests(unittest.TestCase):
@@ -31,6 +34,29 @@ class AuditTests(unittest.TestCase):
             'kind': 'missing_asset', 'tag': 'v2.4.0', 'asset': 'field-notes-windows-amd64.zip',
             'source_size': 1258291,
         }])
+
+    def test_pull_request_demo_reports_exactly_one_missing_discussion_comment(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'forge_audit.py'), 'demo', '--scenario', 'pull-request', '--format', 'json'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report['pull_requests_checked'])
+        self.assertEqual(report['findings'], [
+            {'kind': 'missing_pull_request_comment', 'number': 7, 'source_id': 602},
+        ])
+
+    def test_reports_missing_pull_request_and_merged_to_closed_change(self):
+        github, forgejo = (load_example(platform, 'pull-request') for platform in ('github', 'forgejo'))
+        github['pull_requests'].append({'number': 8, 'state': 'open', 'merged_at': None})
+        forgejo['pull_requests'][0].update(merged=False, merged_at=None)
+        result = forge_audit.compare(forge_audit.snapshot(**github), forge_audit.snapshot(**forgejo))
+        self.assertEqual(result, [
+            {'kind': 'changed_pull_request_state', 'number': 7, 'source': 'merged', 'target': 'closed'},
+            {'kind': 'missing_pull_request_comment', 'number': 7, 'source_id': 602},
+            {'kind': 'missing_pull_request', 'number': 8},
+        ])
 
     def test_restoring_the_asset_makes_demo_repositories_match(self):
         github, forgejo = load_example('github'), load_example('forgejo')
@@ -63,6 +89,9 @@ class AuditTests(unittest.TestCase):
             if endpoint == '/issues':
                 self.assertEqual(params['state'], ['all'])
                 return data['issues'], {}
+            if endpoint == '/pulls':
+                self.assertEqual(params['state'], ['all'])
+                return [], {}
             if endpoint == '/issues/comments':
                 return data['comments'], {}
             if endpoint == '/releases':
@@ -80,9 +109,24 @@ class AuditTests(unittest.TestCase):
         ), redirect_stdout(output):
             result = forge_audit.main(['compare', source.url, target.url, '--format', 'json'])
         self.assertEqual(result, 1)
-        self.assertEqual([item['kind'] for item in json.loads(output.getvalue())['findings']], ['missing_asset'])
+        report = json.loads(output.getvalue())
+        self.assertTrue(report['pull_requests_checked'])
+        self.assertEqual([item['kind'] for item in report['findings']], ['missing_asset'])
         self.assertIn((True, '/releases/13/assets', {'page': ['2'], 'per_page': ['100']}), requests)
         self.assertIn((False, '/releases/3/assets', {'page': ['1'], 'limit': ['50']}), requests)
+
+    def test_fetch_loads_pull_request_discussions_in_a_repository_without_issues(self):
+        example = load_example('forgejo', 'pull-request')
+        repo = forge_audit.Repository.parse(example['url'], github=False)
+        responses = {'/issues': [], '/pulls': example['pull_requests'],
+                     '/issues/comments': example['comments'], '/releases': []}
+        with patch.object(forge_audit, 'get_json', return_value=({'private': False}, {})), patch.object(
+            forge_audit, 'list_objects', side_effect=lambda url, *_args, **_kwargs: responses[url.removeprefix(repo.api)]
+        ), patch.object(forge_audit, 'git_refs', return_value={}):
+            snapshot = forge_audit.fetch(repo)
+        self.assertEqual(snapshot.issues, set())
+        self.assertEqual(snapshot.pull_requests, {7: 'merged'})
+        self.assertEqual(set(snapshot.comments[7]), {114})
 
     def test_truncated_result_is_an_incomplete_check(self):
         output = StringIO()
@@ -106,7 +150,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual([finding['kind'] for finding in result], ['missing_ref', 'changed_asset_size'])
 
     def test_saved_snapshots_compare_offline_without_exporting_comment_text(self):
-        github, forgejo = load_example('github'), load_example('forgejo')
+        github, forgejo = (load_example(platform, 'pull-request') for platform in ('github', 'forgejo'))
         source, target = forge_audit.snapshot(**github), forge_audit.snapshot(**forgejo)
         with TemporaryDirectory() as directory:
             before, after = Path(directory) / 'before.json', Path(directory) / 'after.json'
@@ -116,7 +160,10 @@ class AuditTests(unittest.TestCase):
 
             saved = before.read_text(encoding='utf-8')
             self.assertNotIn(github['comments'][0]['body'], saved)
-            self.assertEqual(len(json.loads(saved)['comments'][0]['sha256']), 64)
+            payload = json.loads(saved)
+            self.assertEqual(payload['version'], 2)
+            self.assertEqual(len(payload['comments'][0]['sha256']), 64)
+            self.assertEqual(payload['pull_requests'], [{'number': 7, 'state': 'merged'}])
             output = StringIO()
             with patch.object(forge_audit, 'fetch') as fetch, redirect_stdout(output):
                 result = forge_audit.main(['compare', str(before), str(after), '--format', 'json'])
@@ -124,6 +171,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(result, 1)
             report = json.loads(output.getvalue())
             self.assertEqual(report['findings'], forge_audit.compare(source, target))
+            self.assertTrue(report['pull_requests_checked'])
             self.assertTrue(report['source_captured_at'].endswith('+00:00'))
             self.assertTrue(report['target_captured_at'].endswith('+00:00'))
 
@@ -141,14 +189,32 @@ class AuditTests(unittest.TestCase):
             output = StringIO()
             with patch.object(forge_audit, 'fetch', return_value=target) as fetch, redirect_stdout(output):
                 result = forge_audit.main(['compare', str(before), target.url, '--format', 'json'])
-                fetch.assert_called_once_with(forge_audit.Repository.parse(target.url, github=False), token=None)
+                fetch.assert_called_once_with(forge_audit.Repository.parse(target.url, github=False),
+                                              token=None, include_pulls=False)
             self.assertEqual(result, 0)
-            self.assertEqual(json.loads(output.getvalue())['findings'], [])
+            report = json.loads(output.getvalue())
+            self.assertFalse(report['pull_requests_checked'])
+            self.assertEqual(report['findings'], [])
+
+    def test_legacy_target_snapshot_does_not_make_saved_pull_requests_look_missing(self):
+        github, forgejo = (load_example(platform, 'pull-request') for platform in ('github', 'forgejo'))
+        del forgejo['pull_requests']
+        with TemporaryDirectory() as directory:
+            before, after = Path(directory) / 'before.json', Path(directory) / 'after.json'
+            forge_audit.write_snapshot(before, forge_audit.snapshot(**github))
+            forge_audit.write_snapshot(after, forge_audit.snapshot(**forgejo))
+            output = StringIO()
+            with redirect_stdout(output):
+                result = forge_audit.main(['compare', str(before), str(after), '--format', 'json'])
+            self.assertEqual(result, 0)
+            report = json.loads(output.getvalue())
+            self.assertFalse(report['pull_requests_checked'])
+            self.assertEqual(report['findings'], [])
 
     def test_unsupported_snapshot_schema_cannot_produce_a_comparison(self):
         with TemporaryDirectory() as directory:
             before = Path(directory) / 'before.json'
-            before.write_text('{"version": 2}', encoding='utf-8')
+            before.write_text('{"version": 99}', encoding='utf-8')
             output = StringIO()
             with patch.object(forge_audit, 'fetch') as fetch, redirect_stdout(output):
                 result = forge_audit.main(['compare', str(before), 'https://codeberg.org/x/y', '--format', 'json'])

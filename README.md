@@ -47,7 +47,9 @@ python forge_audit.py snapshot https://codeberg.org/OWNER/REPO -o after.json
 python forge_audit.py compare before.json after.json --format json
 ```
 
-The output path must be new so a previous baseline is protected. A snapshot carries its capture time, Git refs, issue numbers, comment IDs and timestamps, SHA-256 digests of normalized comment text, and release asset metadata. For a stable baseline, capture while writes to the source repository are paused. The capture reads Git and the APIs in several requests.
+The output path must be new so a previous baseline is protected. A snapshot carries its capture time, Git refs, issue numbers, pull request numbers and states, comment IDs and timestamps, SHA-256 digests of normalized comment text, and release asset metadata. For a stable baseline, capture while writes to the source repository are paused. The capture reads Git and the APIs in several requests.
+
+Snapshots saved by v0.2.0 still work. If either input comes from that version, Forge Audit compares the data available in both inputs and marks `pull_requests_checked` as `false` in the JSON report. To check pull requests, compare two live repositories or use snapshots captured with pull request data.
 
 ## Try the offline example
 
@@ -63,13 +65,16 @@ The synthetic repositories share the same Git refs, issue, comment, and release 
 Differences: 1
 ```
 
+Run the pull request example with `python forge_audit.py demo --scenario pull-request`. Both fixtures contain merged pull request `#7`. One of its two discussion comments is missing on Forgejo, so the example reports exactly one difference and returns `1`.
+
 ## Comparison rules
 
 - **Git branches and tags.** Compare full ref names and exact Git object IDs.
 - **Issues and issue comments.** Match issues by number and comments by creation time and body, ignoring the provider's comment ID. Changed comment text, post-migration edits, or renumbered issues can surface as missing matches.
+- **Pull requests and discussion comments.** Match pull requests by number, distinguish open, closed and merged states, and match their conversation comments by creation time and body. A review or an inline comment on a diff is outside this check.
 - **Published releases.** Match releases by tag and uploaded assets by filename and byte size. File contents, GitHub-generated source archives, and draft releases are outside this check.
 
-The comparison is directional. Extra items on Forgejo are valid. PRs, reviews, issue attachments, issue bodies and state, release notes, and author identities are outside the current scope. Compare soon after importing to reduce differences from later activity. For API behavior, see [GitHub REST API pagination](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) and [Forgejo API usage](https://forgejo.org/docs/latest/user/api/usage/).
+The comparison is directional. Extra items on Forgejo are valid. Issue attachments, issue bodies and state, release notes, and author identities are outside the current scope. Compare soon after importing to reduce differences from later activity. For API behavior, see [GitHub REST API pagination](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) and [Forgejo API usage](https://forgejo.org/docs/latest/user/api/usage/).
 
 ```sh
 python -B -m unittest discover -s tests -v
