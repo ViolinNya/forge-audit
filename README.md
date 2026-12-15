@@ -1,0 +1,48 @@
+# Forge Audit
+
+Check what survived a migration from a public GitHub repository to a public Forgejo repository, including Codeberg. The CLI reads Git refs and public API metadata. It exits with a nonzero status when the repositories differ or the check is incomplete.
+
+## Run a comparison
+
+Requires Python 3.10+ and Git on `PATH`. Run these commands from this directory.
+
+```sh
+python forge_audit.py compare https://github.com/OWNER/REPO https://codeberg.org/OWNER/REPO
+python forge_audit.py compare https://github.com/OWNER/REPO https://forge.example.org/OWNER/REPO --format json
+```
+
+Repository names can differ between hosts. For a Forgejo instance served under a path such as `/git`, include that path in the repository URL.
+
+No credentials are required by default. If a large repository reaches GitHub's anonymous API limit, pass `--github-token-env GITHUB_TOKEN` after setting that environment variable with a GitHub token that can read the public repository. The CLI uses the token only for requests to the GitHub API.
+
+| Exit code | Meaning | JSON `status` |
+| --- | --- | --- |
+| `0` | All checked source items have a match | `match` |
+| `1` | At least one source item is absent or differs | `differences` |
+| `2` | The comparison could not be completed | `incomplete` |
+
+## Try the offline example
+
+```sh
+python forge_audit.py demo
+python forge_audit.py demo --format json
+```
+
+The synthetic repositories share the same Git refs, issue, comment, and release tag. The Forgejo fixture omits the Windows archive. The command exits with `1` and reports a single difference.
+
+```text
+- Missing release asset 'field-notes-windows-amd64.zip' in 'v2.4.0' (1258291 bytes on GitHub)
+Differences: 1
+```
+
+## Comparison rules
+
+- **Git branches and tags.** Compare full ref names and exact Git object IDs.
+- **Issues and issue comments.** Match issues by number and comments by creation time and body, ignoring the provider's comment ID. Changed comment text, post-migration edits, or renumbered issues can surface as missing matches.
+- **Published releases.** Match releases by tag and uploaded assets by filename and byte size. File contents, GitHub-generated source archives, and draft releases are outside this check.
+
+The comparison is directional. Extra items on Forgejo are valid. PRs, reviews, issue attachments, issue bodies and state, release notes, and author identities are outside the current scope. Compare soon after importing to reduce differences from later activity. For API behavior, see [GitHub REST API pagination](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) and [Forgejo API usage](https://forgejo.org/docs/latest/user/api/usage/).
+
+```sh
+python -B -m unittest discover -s tests -v
+```
