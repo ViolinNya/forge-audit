@@ -1,0 +1,24 @@
+{
+  "url": "https://codeberg.org/example/field-notes",
+  "refs": {
+    "refs/heads/main": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "refs/tags/v2.4.0": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "issues": [{"number": 184, "state": "closed", "pull_request": null}],
+  "comments": [
+    {
+      "id": 114,
+      "issue_url": "https://codeberg.org/example/field-notes/issues/184",
+      "created_at": "2026-10-25T18:30:00+00:00",
+      "body": "Confirmed that the export works."
+    }
+  ],
+  "releases": [
+    {
+      "id": 3,
+      "tag_name": "v2.4.0",
+      "draft": false,
+      "assets": [{"id": 5, "name": "field-notes-linux-amd64.tar.gz", "size": 1100595}]
+    }
+  ]
+}
