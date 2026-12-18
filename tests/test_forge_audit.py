@@ -47,6 +47,39 @@ class AuditTests(unittest.TestCase):
             {'kind': 'missing_pull_request_comment', 'number': 7, 'source_id': 602},
         ])
 
+    def test_markdown_demos_link_to_the_affected_github_objects(self):
+        for scenario, link in (
+            ('release', 'https://github.com/example/field-notes/releases/tag/v2.4.0'),
+            ('pull-request', 'https://github.com/example/field-notes/pull/7#issuecomment-602'),
+        ):
+            with self.subTest(scenario=scenario), redirect_stdout(StringIO()) as output:
+                result = forge_audit.main(['demo', '--scenario', scenario, '--format', 'markdown'])
+                self.assertEqual(result, 1)
+                report = output.getvalue()
+                self.assertIn('## Differences (1)', report)
+                self.assertIn(f'[View on GitHub](<{link}>)', report)
+                self.assertIn(f'Pull requests checked: **{"yes" if scenario == "pull-request" else "no"}**', report)
+
+    def test_markdown_escapes_asset_names_and_encodes_release_links(self):
+        github, forgejo = load_example('github'), load_example('forgejo')
+        github['releases'][0]['tag_name'] = forgejo['releases'][0]['tag_name'] = 'v2.4.0+build'
+        github['releases'][0]['assets'][1]['name'] = '[download](https://outside.example/<img>)'
+        source, target = forge_audit.snapshot(**github), forge_audit.snapshot(**forgejo)
+        report = forge_audit.markdown_report(source, target, forge_audit.compare(source, target), False)
+        self.assertIn(r'\[download\]', report)
+        self.assertIn('&lt;img&gt;', report)
+        self.assertNotIn('[download](https://outside.example/', report)
+        self.assertIn('/releases/tag/v2.4.0%2Bbuild>', report)
+        self.assertIn('No differences in the checked data.', forge_audit.markdown_report(target, target, [], False))
+
+    def test_markdown_incomplete_report_keeps_exit_code_two(self):
+        with patch.object(forge_audit, 'comparison_inputs', side_effect=forge_audit.AuditError('HTTP 503')), \
+             redirect_stdout(StringIO()) as output:
+            result = forge_audit.main(['compare', 'source.json', 'target.json', '--format', 'markdown'])
+        self.assertEqual(result, 2)
+        self.assertIn('**Comparison incomplete.**', output.getvalue())
+        self.assertIn('HTTP 503', output.getvalue())
+
     def test_reports_missing_pull_request_and_merged_to_closed_change(self):
         github, forgejo = (load_example(platform, 'pull-request') for platform in ('github', 'forgejo'))
         github['pull_requests'].append({'number': 8, 'state': 'open', 'merged_at': None})

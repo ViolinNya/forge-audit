@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import re
 import subprocess
 import sys
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -24,7 +25,7 @@ class AuditError(Exception):
 GIT_OBJECT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 SNAPSHOT_VERSION = 2
 PULL_REQUEST_STATES = {'open', 'closed', 'merged'}
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 
 
 @dataclass(frozen=True)
@@ -384,6 +385,42 @@ MESSAGES = {
 }
 
 
+def markdown_text(value):
+    text = escape(' '.join(str(value).splitlines()), quote=False)
+    return re.sub(r'([\\`*_\[\]~|])', r'\\\1', text)
+
+
+def markdown_link(label, url):
+    return f'[{markdown_text(label)}](<{quote(url, safe=":/%#[]")}>)'
+
+
+def markdown_report(source, target, findings, pull_requests_checked):
+    lines = ['# Forge Audit', '']
+    for label, data in (('GitHub', source), ('Forgejo', target)):
+        captured = f' (snapshot {markdown_text(data.captured_at)})' if data.captured_at else ''
+        lines.append(f'- **{label}** {markdown_link(data.url, data.url)}{captured}')
+    lines.extend(['', f'Pull requests checked: **{"yes" if pull_requests_checked else "no"}**', ''])
+    if not findings:
+        lines.append('**No differences in the checked data.**')
+        return '\n'.join(lines)
+
+    lines.extend([f'## Differences ({len(findings)})', ''])
+    for finding in findings:
+        message = markdown_text(MESSAGES[finding['kind']].format(**finding))
+        path = None
+        if 'number' in finding:
+            section = 'pull' if 'pull_request' in finding['kind'] else 'issues'
+            path = f'{section}/{finding["number"]}'
+            if 'source_id' in finding:
+                path += f'#issuecomment-{finding["source_id"]}'
+        elif 'tag' in finding:
+            path = f'releases/tag/{quote(finding["tag"], safe="")}'
+        if path:
+            message += ' ' + markdown_link('View on GitHub', f'{source.url}/{path}')
+        lines.append(f'- {message}')
+    return '\n'.join(lines)
+
+
 def demo_snapshots(scenario):
     examples = Path(__file__).resolve().parent / 'examples'
     if scenario == 'pull-request':
@@ -408,7 +445,7 @@ def main(argv=None):
     demo = commands.add_parser('demo', help='Run an offline example')
     demo.add_argument('--scenario', choices=('release', 'pull-request'), default='release')
     for command in (pair, demo):
-        command.add_argument('--format', choices=('text', 'json'), default='text')
+        command.add_argument('--format', choices=('text', 'json', 'markdown'), default='text')
     args = parser.parse_args(argv)
 
     try:
@@ -430,6 +467,8 @@ def main(argv=None):
             print(f'Snapshot not saved: {error}', file=sys.stderr)
         elif args.format == 'json':
             print(json.dumps({'status': 'incomplete', 'error': str(error)}))
+        elif args.format == 'markdown':
+            print(f'# Forge Audit\n\n**Comparison incomplete.**\n\n{markdown_text(error)}')
         else:
             print(f'Comparison incomplete: {error}', file=sys.stderr)
         return 2
@@ -442,6 +481,8 @@ def main(argv=None):
             if data.captured_at:
                 report[f'{side}_captured_at'] = data.captured_at
         print(json.dumps(report, indent=2))
+    elif args.format == 'markdown':
+        print(markdown_report(source, target, findings, pull_requests_checked))
     else:
         for label, data in (('GitHub ', source), ('Forgejo', target)):
             captured = f' (snapshot {data.captured_at})' if data.captured_at else ''

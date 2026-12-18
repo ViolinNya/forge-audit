@@ -21,6 +21,15 @@ No credentials are required by default. If a large repository reaches GitHub's a
 | `1` | At least one source item is absent or differs | `differences` |
 | `2` | The comparison could not be completed | `incomplete` |
 
+## Share a Markdown report
+
+Use `--format markdown` to generate a report for an issue, pull request or migration checklist. It includes the repository links, capture times for saved snapshots, pull request coverage, and links to the affected GitHub discussions and releases. The comparison exit codes remain the same.
+
+```sh
+python forge_audit.py compare before.json after.json --format markdown > audit.md
+python forge_audit.py demo --scenario pull-request --format markdown
+```
+
 ## Real migration check: RE5Fix
 
 On 2026-12-15, Forge Audit compared the [archived GitHub repository and migration notice](https://github.com/Lyall/RE5Fix) with the [repository on Codeberg](https://codeberg.org/Lyall/RE5Fix).
